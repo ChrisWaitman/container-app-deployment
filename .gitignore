@@ -1,0 +1,23 @@
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+.azure/
+
+# Operating system and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Logs and generated artifacts
+*.log
+coverage/
+dist/
+build/
+
+# Common local dependency/cache directories
+node_modules/
+.venv/
+venv/
+__pycache__/

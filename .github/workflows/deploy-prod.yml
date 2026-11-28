@@ -1,0 +1,77 @@
+name: Deploy to production
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_run_id:
+        description: Run ID of the successful "Deploy to test" workflow
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+  id-token: write
+
+jobs:
+  resolve-tested-image:
+    runs-on: ubuntu-latest
+    outputs:
+      image_ref: ${{ steps.image.outputs.image_ref }}
+    steps:
+      - name: Verify successful test deployment run
+        uses: actions/github-script@v7
+        env:
+          TEST_RUN_ID: ${{ inputs.test_run_id }}
+        with:
+          script: |
+            const runId = Number(process.env.TEST_RUN_ID);
+            if (!Number.isSafeInteger(runId) || runId <= 0) {
+              throw new Error("test_run_id must be a positive workflow run ID.");
+            }
+
+            const { data: run } = await github.rest.actions.getWorkflowRun({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: runId,
+            });
+
+            if (
+              !run.path.startsWith(".github/workflows/deploy-test.yml") ||
+              run.event !== "workflow_dispatch" ||
+              run.status !== "completed" ||
+              run.conclusion !== "success"
+            ) {
+              throw new Error("The referenced run must be a successful Deploy to test workflow.");
+            }
+
+      - name: Download image reference tested by that run
+        uses: actions/download-artifact@v4
+        with:
+          name: tested-image
+          path: tested-image
+          run-id: ${{ inputs.test_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read tested image reference
+        id: image
+        run: |
+          IMAGE_REF="$(cat tested-image/image-ref.txt)"
+          if [[ -z "$IMAGE_REF" ]]; then
+            echo "The test run did not contain an image reference." >&2
+            exit 1
+          fi
+          echo "image_ref=$IMAGE_REF" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Promoting tested image"
+            echo
+            echo "\`$IMAGE_REF\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: resolve-tested-image
+    uses: ./.github/workflows/deploy-container-app.yml
+    with:
+      target_environment: prod
+      image_ref: ${{ needs.resolve-tested-image.outputs.image_ref }}
+    secrets: inherit

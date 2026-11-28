@@ -1,0 +1,71 @@
+name: Deploy container app
+
+on:
+  workflow_call:
+    inputs:
+      target_environment:
+        description: GitHub environment name (dev, test, or prod)
+        required: true
+        type: string
+      image_ref:
+        description: Full ACR image reference pinned by sha256 digest
+        required: true
+        type: string
+    outputs:
+      image_ref:
+        description: The image reference deployed
+        value: ${{ jobs.deploy.outputs.image_ref }}
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, linux, x64]
+    environment: ${{ inputs.target_environment }}
+    outputs:
+      image_ref: ${{ inputs.image_ref }}
+    steps:
+      - name: Validate deployment inputs
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.target_environment }}
+          IMAGE_REF: ${{ inputs.image_ref }}
+          ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
+          ACR_IMAGE_NAME: ${{ vars.ACR_IMAGE_NAME }}
+        shell: bash
+        run: |
+          case "$TARGET_ENVIRONMENT" in
+            dev|test|prod) ;;
+            *) echo "Unsupported deployment environment: $TARGET_ENVIRONMENT" >&2; exit 1 ;;
+          esac
+
+          expected_prefix="${ACR_LOGIN_SERVER}/${ACR_IMAGE_NAME}@sha256:"
+          case "$IMAGE_REF" in
+            "$expected_prefix"*) ;;
+            *) echo "Image reference must use the configured ACR repository and a sha256 digest." >&2; exit 1 ;;
+          esac
+
+          digest="${IMAGE_REF##*@sha256:}"
+          if [[ ! "$digest" =~ ^[a-f0-9]{64}$ ]]; then
+            echo "Image reference must contain a complete sha256 digest." >&2
+            exit 1
+          fi
+
+      - name: Sign in to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy image
+        env:
+          AZURE_CONTAINER_APP_NAME: ${{ vars.AZURE_CONTAINER_APP_NAME }}
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          IMAGE_REF: ${{ inputs.image_ref }}
+        run: |
+          az containerapp update \
+            --name "$AZURE_CONTAINER_APP_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --image "$IMAGE_REF"

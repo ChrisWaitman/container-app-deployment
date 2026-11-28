@@ -1,0 +1,46 @@
+name: Deploy to test
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_ref:
+        description: Full immutable ACR reference from a successful build run (repo@sha256:...)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    uses: ./.github/workflows/deploy-container-app.yml
+    with:
+      target_environment: test
+      image_ref: ${{ inputs.image_ref }}
+    secrets: inherit
+
+  record-tested-image:
+    needs: deploy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Write tested image reference
+        env:
+          IMAGE_REF: ${{ needs.deploy.outputs.image_ref }}
+        run: |
+          printf '%s\n' "$IMAGE_REF" > image-ref.txt
+          {
+            echo "### Image deployed to test"
+            echo
+            echo "\`$IMAGE_REF\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save tested image reference
+        uses: actions/upload-artifact@v4
+        with:
+          name: tested-image
+          path: image-ref.txt
+          if-no-files-found: error
+          retention-days: 90
