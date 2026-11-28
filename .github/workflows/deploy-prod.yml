@@ -1,12 +1,9 @@
-name: Deploy to production
+name: Promote tested release to production
 
 on:
-  workflow_dispatch:
-    inputs:
-      test_run_id:
-        description: Run ID of the successful "Deploy to test" workflow
-        required: true
-        type: string
+  push:
+    tags:
+      - "v*"
 
 permissions:
   actions: read
@@ -17,55 +14,101 @@ jobs:
   resolve-tested-image:
     runs-on: ubuntu-latest
     outputs:
-      image_ref: ${{ steps.image.outputs.image_ref }}
+      image_ref: ${{ steps.read-image.outputs.image_ref }}
     steps:
-      - name: Verify successful test deployment run
+      - name: Find the successful test run for this release
+        id: find-run
         uses: actions/github-script@v7
-        env:
-          TEST_RUN_ID: ${{ inputs.test_run_id }}
         with:
           script: |
-            const runId = Number(process.env.TEST_RUN_ID);
-            if (!Number.isSafeInteger(runId) || runId <= 0) {
-              throw new Error("test_run_id must be a positive workflow run ID.");
+            const tag = context.ref.replace(/^refs\/tags\//, "");
+            if (!/^v[^/]+$/.test(tag)) {
+              throw new Error(`Unexpected release tag format: ${tag}`);
             }
 
-            const { data: run } = await github.rest.actions.getWorkflowRun({
+            const { data: taggedCommit } = await github.rest.repos.getCommit({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              run_id: runId,
+              ref: context.sha,
             });
 
-            if (
-              !run.path.startsWith(".github/workflows/deploy-test.yml") ||
-              run.event !== "workflow_dispatch" ||
-              run.status !== "completed" ||
-              run.conclusion !== "success"
-            ) {
-              throw new Error("The referenced run must be a successful Deploy to test workflow.");
+            const { data: comparison } = await github.rest.repos.compareCommits({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              base: "main",
+              head: context.sha,
+            });
+            if (!["behind", "identical"].includes(comparison.status)) {
+              throw new Error("The version tag must point to a commit on main.");
             }
 
-      - name: Download image reference tested by that run
+            if (taggedCommit.parents.length !== 2) {
+              throw new Error("Expected the version tag to point to a two-parent release merge commit.");
+            }
+            const releaseCommit = taggedCommit.parents[1].sha;
+            const releaseBranch = `release/${tag}`;
+
+            let testRun;
+            for await (const page of github.paginate.iterator(
+              github.rest.actions.listWorkflowRuns,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                workflow_id: "deploy-test.yml",
+                branch: releaseBranch,
+                event: "push",
+                status: "success",
+                per_page: 100,
+              },
+            )) {
+              testRun = page.data.workflow_runs.find(
+                (run) => run.head_sha === releaseCommit,
+              );
+              if (testRun) break;
+            }
+
+            if (!testRun) {
+              throw new Error(
+                `No successful test run found for ${releaseBranch} at ${releaseCommit}.`,
+              );
+            }
+
+            core.setOutput("test_run_id", String(testRun.id));
+            core.setOutput("release_commit", releaseCommit);
+            core.info(`Using successful test run ${testRun.id} for ${releaseCommit}.`);
+
+      - name: Download the tested image metadata
         uses: actions/download-artifact@v4
         with:
           name: tested-image
           path: tested-image
-          run-id: ${{ inputs.test_run_id }}
+          run-id: ${{ steps.find-run.outputs.test_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Read tested image reference
-        id: image
+      - name: Verify tested source and read image reference
+        id: read-image
+        env:
+          EXPECTED_SOURCE_SHA: ${{ steps.find-run.outputs.release_commit }}
         run: |
-          IMAGE_REF="$(cat tested-image/image-ref.txt)"
-          if [[ -z "$IMAGE_REF" ]]; then
-            echo "The test run did not contain an image reference." >&2
+          SOURCE_SHA="$(cat tested-image/source-sha.txt)"
+          if [[ "$SOURCE_SHA" != "$EXPECTED_SOURCE_SHA" ]]; then
+            echo "Test artifact source commit does not match the release merge parent." >&2
             exit 1
           fi
+
+          IMAGE_REF="$(cat tested-image/image-ref.txt)"
+          if [[ -z "$IMAGE_REF" ]]; then
+            echo "Test artifact does not contain an image reference." >&2
+            exit 1
+          fi
+
           echo "image_ref=$IMAGE_REF" >> "$GITHUB_OUTPUT"
           {
-            echo "### Promoting tested image"
+            echo "### Promoting tested release"
             echo
-            echo "\`$IMAGE_REF\`"
+            echo "- Version tag: \`${GITHUB_REF_NAME}\`"
+            echo "- Tested source commit: \`$SOURCE_SHA\`"
+            echo "- Immutable image reference: \`$IMAGE_REF\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
   deploy:

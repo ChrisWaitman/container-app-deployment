@@ -3,7 +3,7 @@ name: Build and deploy to dev
 on:
   push:
     branches:
-      - main
+      - develop
 
 permissions:
   contents: read
@@ -38,7 +38,7 @@ jobs:
         with:
           context: .
           push: true
-          tags: ${{ vars.ACR_LOGIN_SERVER }}/${{ vars.ACR_IMAGE_NAME }}:${{ github.sha }}
+          tags: ${{ vars.ACR_LOGIN_SERVER }}/${{ vars.ACR_IMAGE_NAME }}:dev-${{ github.sha }}
 
       - name: Record immutable image reference
         id: image
@@ -53,7 +53,7 @@ jobs:
             echo "### Image built"
             echo
             echo "- Commit: \`${GITHUB_SHA}\`"
-            echo "- Readable tag: \`${ACR_LOGIN_SERVER}/${ACR_IMAGE_NAME}:${GITHUB_SHA}\`"
+            echo "- Readable tag: \`${ACR_LOGIN_SERVER}/${ACR_IMAGE_NAME}:dev-${GITHUB_SHA}\`"
             echo "- Immutable reference: \`$IMAGE_REF\`"
           } >> "$GITHUB_STEP_SUMMARY"
 

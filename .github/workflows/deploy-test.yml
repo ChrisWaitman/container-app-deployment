@@ -1,46 +1,105 @@
-name: Deploy to test
+name: Build and deploy release to test
 
 on:
-  workflow_dispatch:
-    inputs:
-      image_ref:
-        description: Full immutable ACR reference from a successful build run (repo@sha256:...)
-        required: true
-        type: string
+  push:
+    branches:
+      - "release/v*"
 
 permissions:
   contents: read
   id-token: write
 
 jobs:
-  deploy:
+  build:
+    runs-on: [self-hosted, linux, x64]
+    environment: build
+    outputs:
+      image_ref: ${{ steps.image.outputs.image_ref }}
+      source_sha: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sign in to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign in to Azure Container Registry
+        env:
+          ACR_NAME: ${{ vars.ACR_NAME }}
+        run: az acr login --name "$ACR_NAME"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push release image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ vars.ACR_LOGIN_SERVER }}/${{ vars.ACR_IMAGE_NAME }}:release-${{ github.sha }}
+
+      - name: Record immutable image reference
+        id: image
+        env:
+          ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
+          ACR_IMAGE_NAME: ${{ vars.ACR_IMAGE_NAME }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          IMAGE_REF="${ACR_LOGIN_SERVER}/${ACR_IMAGE_NAME}@${IMAGE_DIGEST}"
+          echo "image_ref=$IMAGE_REF" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Release image built"
+            echo
+            echo "- Release branch: \`${GITHUB_REF_NAME}\`"
+            echo "- Release commit: \`${GITHUB_SHA}\`"
+            echo "- Readable tag: \`${ACR_LOGIN_SERVER}/${ACR_IMAGE_NAME}:release-${GITHUB_SHA}\`"
+            echo "- Immutable reference: \`$IMAGE_REF\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-test:
+    needs: build
     uses: ./.github/workflows/deploy-container-app.yml
     with:
       target_environment: test
-      image_ref: ${{ inputs.image_ref }}
+      image_ref: ${{ needs.build.outputs.image_ref }}
     secrets: inherit
 
-  record-tested-image:
-    needs: deploy
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
+  test-release:
+    needs: [build, deploy-test]
+    runs-on: [self-hosted, linux, x64]
     steps:
-      - name: Write tested image reference
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Configure release candidate tests (required)
+        run: |
+          echo "::error::Replace this fail-closed step with the release test command before promoting releases."
+          exit 1
+
+      - name: Write tested image metadata
         env:
-          IMAGE_REF: ${{ needs.deploy.outputs.image_ref }}
+          IMAGE_REF: ${{ needs.build.outputs.image_ref }}
+          SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
         run: |
           printf '%s\n' "$IMAGE_REF" > image-ref.txt
+          printf '%s\n' "$SOURCE_SHA" > source-sha.txt
           {
-            echo "### Image deployed to test"
+            echo "### Release image passed tests"
             echo
-            echo "\`$IMAGE_REF\`"
+            echo "- Source commit: \`$SOURCE_SHA\`"
+            echo "- Image reference: \`$IMAGE_REF\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Save tested image reference
+      - name: Save tested release image
         uses: actions/upload-artifact@v4
         with:
           name: tested-image
-          path: image-ref.txt
+          path: |
+            image-ref.txt
+            source-sha.txt
           if-no-files-found: error
           retention-days: 90
